@@ -112,6 +112,16 @@ function Show-MainForm {
     }
     $form.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
 
+    function Test-IsAdminRun {
+        try {
+            $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            $p = New-Object System.Security.Principal.WindowsPrincipal($id)
+            return $p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+        } catch {
+            return $false
+        }
+    }
+
     # --- ВЕРХНЯЯ ПАНЕЛЬ ---
     $lblPC = New-Object System.Windows.Forms.Label
     $lblPC.Text = "Имя ПК:"
@@ -135,7 +145,7 @@ function Show-MainForm {
     $btnConnect = New-Object System.Windows.Forms.Button
     $btnConnect.Text = "Подключить"
     $btnConnect.Location = New-Object System.Drawing.Point(275, 10)
-    $btnConnect.Size = New-Object System.Drawing.Size(90, 28)
+    $btnConnect.Size = New-Object System.Drawing.Size(100, 28)
     $btnConnect.BackColor = $panelColor
     $btnConnect.ForeColor = [System.Drawing.Color]::FromArgb(166, 227, 161)
     $btnConnect.FlatStyle = 'Flat'
@@ -151,8 +161,8 @@ function Show-MainForm {
 
     $lblStatus = New-Object System.Windows.Forms.Label
     $lblStatus.Text = "Статус: Отключено"
-    $lblStatus.Location = New-Object System.Drawing.Point(375, 14)
-    $lblStatus.Size = New-Object System.Drawing.Size(270, 22)
+    $lblStatus.Location = New-Object System.Drawing.Point(385, 14)
+    $lblStatus.Size = New-Object System.Drawing.Size(260, 22)
     $lblStatus.ForeColor = [System.Drawing.Color]::FromArgb(243, 139, 168)
     $lblStatus.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
     $form.Controls.Add($lblStatus)
@@ -375,6 +385,7 @@ function Show-MainForm {
     )
 
     $script:ActiveJob = $null
+    $script:CurrentLogName = "System"
 
     function Set-StatusBanner {
         param(
@@ -589,7 +600,7 @@ function Show-MainForm {
         $rs.Open()
 
         $helperFuncs = @(
-            "Ensure-PsExec", "Test-TcpPort", "Mount-RemoteShare",
+            "Test-IsLocalAdmin", "Ensure-PsExec", "Test-TcpPort", "Mount-RemoteShare",
             "Connect-ToRemotePC", "Disconnect-RemotePC", "Invoke-RemoteScriptBlock",
             "Remove-PsExecNoiseFromText", "Get-CleanRemoteLines",
             "ConvertFrom-RemoteJsonText", "Invoke-ParallelRemote",
@@ -618,8 +629,11 @@ function Show-MainForm {
             $scriptDirCandidate = Split-Path -Path ([string]$global:InstallerDir) -Parent
         }
 
+        $customCmdCandidate = if ($ArgsMap -and $ArgsMap.ContainsKey("Cmd")) { [string]$ArgsMap["Cmd"] } else { "" }
+
         $rs.SessionStateProxy.SetVariable("FunctionMap", $funcMap)
         $rs.SessionStateProxy.SetVariable("ArgsMap", $(if ($ArgsMap) { $ArgsMap } else { @{} }))
+        $rs.SessionStateProxy.SetVariable("customCmdVar", $customCmdCandidate)
         $rs.SessionStateProxy.SetVariable("cShareVar", $cShare)
         $rs.SessionStateProxy.SetVariable("psSessionVar", @($global:PSSession))
         $rs.SessionStateProxy.SetVariable("scriptDirVar", $scriptDirCandidate)
@@ -766,7 +780,8 @@ $global:PSSession = $psSessionVar
                 $global:PSSession = $cleanTargets
                 Set-StatusBanner -Text ("Статус: Подключено ({0})" -f $cleanTargets.Count) -Color $actionColor
                 foreach ($b in $allActionButtons) { $b.Enabled = $true }
-                Write-SuccessLog -LogBox $global:txtLog -Message ("Подключение установлено: {0}" -f ($cleanTargets -join ", ")) -TargetPC "General"
+                $admState = if (Test-IsAdminRun) { "запущено под администратором (ДА)" } else { "запущено БЕЗ прав администратора (НЕТ)" }
+                Write-SuccessLog -LogBox $global:txtLog -Message ("Подключение установлено: {0} | Сессия {1}" -f ($cleanTargets -join ", "), $admState) -TargetPC "General"
             } else {
                 $global:PSSession = @()
                 Set-StatusBanner -Text "Статус: Ошибка" -Color $dangerColor
@@ -828,7 +843,7 @@ $global:PSSession = $psSessionVar
             $netUseResult = cmd.exe /c ("net use {0} 2>&1" -f $sharePath)
             if ($netUseResult -match "Команда выполнена успешно|The command completed successfully|Уже есть|already exists") {
                 $steps += [PSCustomObject]@{ Kind = "ok"; Msg = ("Шаг 2 (SMB): Доступ к {0} подтверждён." -f $sharePath) }
-                $out = Invoke-RemoteScriptBlock -ComputerName $targetPc -ScriptBlock { whoami }
+                $out = Invoke-RemoteScriptBlock $targetPc -ScriptBlock { whoami }
                 $who = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join ' ').Trim()
                 if ($who) {
                     $steps += [PSCustomObject]@{ Kind = "ok"; Msg = ("Шаг 3 (PsExec): Удалённый процесс активен от имени: {0}" -f $who) }
@@ -917,14 +932,20 @@ $global:PSSession = $psSessionVar
 
     $btnRunCmd.Add_Click({
         $targets = @(Get-CleanSessionTargets)
-        $cmd = [Microsoft.VisualBasic.Interaction]::InputBox("Введите команду:", "Выполнить команду", "whoami")
-        if ($cmd) {
-            Start-BackgroundAction -CommandTitle ("Команда: {0}" -f $cmd) -ArgsMap @{ Targets = $targets; Cmd = $cmd } -WorkerBlock {
-                Invoke-RemoteCustomCommand -Session $ArgsMap.Targets -Command $ArgsMap.Cmd
-            } -OnComplete {
-                param($data)
-                foreach ($r in @($data)) { Write-RemoteResult -ResultObject $r }
-            }
+        if ($targets.Count -eq 0) { return }
+
+        $cmd = [Microsoft.VisualBasic.Interaction]::InputBox("Введите команду:", "Выполнить команду", "quser")
+        if ([string]::IsNullOrWhiteSpace($cmd)) { return }
+        $cmdClean = $cmd.Trim()
+
+        $cmdFile = "D:\HELPER\custom_cmd.txt"
+        [System.IO.File]::WriteAllText($cmdFile, $cmdClean, [System.Text.Encoding]::UTF8)
+
+        Start-BackgroundAction -CommandTitle ("Команда: {0}" -f $cmdClean) -ArgsMap @{ Targets = $targets; Cmd = $cmdClean } -WorkerBlock {
+            Invoke-RemoteCustomCommand -Session $ArgsMap.Targets -Command ([string]$ArgsMap.Cmd)
+        } -OnComplete {
+            param($data)
+            foreach ($r in @($data)) { Write-RemoteResult -ResultObject $r }
         }
     })
 
@@ -1054,6 +1075,55 @@ $global:PSSession = $psSessionVar
         }
     })
 
+    $btnEventLogs.Add_Click({
+        $targets = @(Get-CleanSessionTargets)
+        if ($targets.Count -eq 0) { return }
+        $logInput = [Microsoft.VisualBasic.Interaction]::InputBox("Введите имя журнала (System, Application, Security):", "Журналы Windows", "System")
+        if ([string]::IsNullOrWhiteSpace($logInput)) { return }
+        $logNameFinal = $logInput.Trim()
+        $script:CurrentLogName = $logNameFinal
+
+        Start-BackgroundAction -CommandTitle ("Журнал Windows: {0}" -f $logNameFinal) -ArgsMap @{ Targets = $targets; LogName = $logNameFinal } -WorkerBlock {
+            Get-RemoteEventLogs -Session $ArgsMap.Targets -LogName ([string]$ArgsMap.LogName) -MaxEvents 30
+        } -OnComplete {
+            param($data)
+            $events = @($data)
+            $activeLog = $script:CurrentLogName
+            if ($events.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace([string]$events[0].LogName)) {
+                $activeLog = [string]$events[0].LogName
+            }
+            if ([string]::IsNullOrWhiteSpace($activeLog)) { $activeLog = "System" }
+
+            if ($events.Count -eq 0) {
+                Write-ErrorLog -LogBox $global:txtLog -Message ("Записи в журнале '{0}' не найдены." -f $activeLog) -TargetPC "General"
+                return
+            }
+
+            Write-SuccessLog -LogBox $global:txtLog -Message ("Загружено записей из '{0}': {1}" -f $activeLog, $events.Count) -TargetPC "General"
+            $formLogs = New-Object System.Windows.Forms.Form
+            $formLogs.Text = "Журнал Windows: $activeLog"
+            $formLogs.Size = New-Object System.Drawing.Size(860, 440)
+            $formLogs.BackColor = $bgColor
+            $formLogs.ForeColor = $textColor
+
+            $grid = New-Object System.Windows.Forms.DataGridView
+            $grid.Location = New-Object System.Drawing.Point(10, 10)
+            $grid.Size = New-Object System.Drawing.Size(825, 380)
+            $grid.BackgroundColor = $bgColor
+            $grid.DefaultCellStyle.BackColor = $bgColor
+            $grid.DefaultCellStyle.ForeColor = $textColor
+            $grid.AutoSizeColumnsMode = 'Fill'
+            $grid.ReadOnly = $true
+            $grid.SelectionMode = 'FullRowSelect'
+            $grid.DataSource = [System.Collections.ArrayList]@($events)
+            $formLogs.Controls.Add($grid)
+
+            [DarkTitleBar]::Apply($formLogs.Handle)
+            [void]$formLogs.ShowDialog()
+            $formLogs.Dispose()
+        }
+    })
+
     $btnServices.Add_Click({
         $targets = @(Get-CleanSessionTargets)
         $filter = [Microsoft.VisualBasic.Interaction]::InputBox("Введите имя службы:", "Поиск служб", "")
@@ -1161,7 +1231,7 @@ $global:PSSession = $psSessionVar
                         Invoke-ParallelRemote -ComputerNames $ArgsMap.Targets -ExtraArgs @($ArgsMap.SId) -PerComputerBlock {
                             param($pcName, $argsArr)
                             $idVal = $argsArr[0]
-                            $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+                            $out = Invoke-RemoteScriptBlock $pcName -ScriptBlock {
                                 param($id)
                                 try {
                                     logoff $id 2>&1 | Out-Null
@@ -1267,7 +1337,12 @@ $global:PSSession = $psSessionVar
             $txtPC.Text = $global:PCHistory[0]
         }
         Refresh-InstallerList
-        Write-UILog -LogBox $global:txtLog -Message "Программа запущена (SMB, фоновый режим)." -TargetPC "General" -Color ([System.Drawing.Color]::Silver)
+        $isAdmRun = Test-IsAdminRun
+        $admText = if ($isAdmRun) { "ДА (администратор)" } else { "НЕТ (не администратор)" }
+        Write-UILog -LogBox $global:txtLog -Message ("Программа запущена (SMB, фоновый режим). Права администратора: {0}." -f $admText) -TargetPC "General" -Color ([System.Drawing.Color]::Silver)
+        if (-not $isAdmRun) {
+            Write-ErrorLog -LogBox $global:txtLog -Message "Внимание: зайдено НЕ под администратором! Перезапустите от имени администратора для полной работы SMB и PsExec." -TargetPC "General"
+        }
         $txtPC.Focus()
     })
 
