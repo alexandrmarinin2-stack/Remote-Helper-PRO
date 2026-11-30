@@ -1,261 +1,536 @@
-﻿function Get-RemoteSystemInfo {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        $os = Get-CimInstance Win32_OperatingSystem
-        $uptime = (Get-Date) - $os.LastBootUpTime
-        "OS: $($os.Caption) | Uptime: $([math]::Round($uptime.TotalDays, 1)) days"
-    } | Select-Object PSComputerName, @{N='Info';E={$_}}
-}
+﻿# Actions.ps1
 
-function Invoke-RemoteCustomCommand {
-    param($Session, [string]$Command)
-    return Invoke-Command -Session $Session -ScriptBlock { Invoke-Expression $using:Command }
+function Copy-RemoteInstaller {
+    param(
+        [string[]]$Session,
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath
+    )
+    if (-not (Test-Path -LiteralPath $FilePath)) {
+        throw ("Файл установщика не найден: {0}" -f $FilePath)
+    }
+    $fileName = [System.IO.Path]::GetFileName($FilePath)
+
+    return @(Invoke-ParallelRemote -ComputerNames $Session -ExtraArgs @($FilePath, $fileName) -PerComputerBlock {
+        param($pcName, $argsArr)
+        $srcFile = [string]$argsArr[0]
+        $fName = [string]$argsArr[1]
+        $remoteDest = "\\{0}\C`$\Windows\Temp\{1}" -f $pcName, $fName
+        try {
+            Copy-Item -LiteralPath $srcFile -Destination $remoteDest -Force -ErrorAction Stop
+            [PSCustomObject]@{
+                PSComputerName = $pcName
+                Status         = "ok"
+                Output         = ("Файл {0} скопирован в C:\Windows\Temp\" -f $fName)
+            }
+        } catch {
+            [PSCustomObject]@{
+                PSComputerName = $pcName
+                Status         = "err"
+                Output         = ("Ошибка копирования: {0}" -f $_.Exception.Message)
+            }
+        }
+    })
 }
 
 function Install-RemoteMsi {
-    param($Session, [string]$FilePath)
-    $fileName = Split-Path $FilePath -Leaf
-    Copy-Item -Path $FilePath -Destination "C:\Windows\Temp\$fileName" -ToSession $Session -Force
-    return Invoke-Command -Session $Session -ScriptBlock {
-        param($name)
-        $p = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i C:\Windows\Temp\$name /qn /norestart" -Wait -PassThru
-        return "Код установки: $($p.ExitCode)"
-    } -ArgumentList $fileName
+    param(
+        [string[]]$Session,
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string]$Arguments = "/qn /norestart"
+    )
+    $copied = @(Copy-RemoteInstaller -Session $Session -FilePath $FilePath)
+    $results = [System.Collections.Generic.List[object]]::new()
+    $fileName = [System.IO.Path]::GetFileName($FilePath)
+
+    foreach ($c in $copied) {
+        if ($c.Status -ne "ok") {
+            [void]$results.Add($c)
+            continue
+        }
+        $pcName = $c.PSComputerName
+        $remoteTarget = "C:\Windows\Temp\{0}" -f $fileName
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            param($msiPath, $msiArgs)
+            try {
+                $p = Start-Process -FilePath "msiexec.exe" -ArgumentList ("/i `"{0}`" {1}" -f $msiPath, $msiArgs) -Wait -PassThru -ErrorAction Stop
+                return ("CODE:{0}" -f $p.ExitCode)
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
+            }
+        } -ArgumentList @($remoteTarget, $Arguments)
+
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [void]$results.Add([PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = ("Ошибка MSI: {0}" -f $matches[1]) })
+        } elseif ($line -match "^CODE:(-?\d+)$") {
+            $code = [int]$matches[1]
+            $st = if ($code -eq 0 -or $code -eq 3010) { "ok" } else { "err" }
+            [void]$results.Add([PSCustomObject]@{ PSComputerName = $pcName; Status = $st; Output = ("Код установки: {0}" -f $code) })
+        } else {
+            [void]$results.Add([PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = ("Установка завершена: {0}" -f $line) })
+        }
+    }
+    return @($results)
 }
 
 function Install-RemoteExe {
-    param($Session, [string]$FilePath, [string]$Arguments)
-    $fileName = Split-Path $FilePath -Leaf
-    Copy-Item -Path $FilePath -Destination "C:\Windows\Temp\$fileName" -ToSession $Session -Force
-    return Invoke-Command -Session $Session -ScriptBlock {
-        param($name, $args)
-        $p = Start-Process -FilePath "C:\Windows\Temp\$name" -ArgumentList $args -Wait -PassThru
-        return "Код установки: $($p.ExitCode)"
-    } -ArgumentList $fileName, $Arguments
-}
+    param(
+        [string[]]$Session,
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string]$Arguments = "/S"
+    )
+    $copied = @(Copy-RemoteInstaller -Session $Session -FilePath $FilePath)
+    $results = [System.Collections.Generic.List[object]]::new()
+    $fileName = [System.IO.Path]::GetFileName($FilePath)
 
-function Restart-RemotePC {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock { Restart-Computer -Force; return "Команда перезагрузки отправлена." }
-}
+    foreach ($c in $copied) {
+        if ($c.Status -ne "ok") {
+            [void]$results.Add($c)
+            continue
+        }
+        $pcName = $c.PSComputerName
+        $remoteTarget = "C:\Windows\Temp\{0}" -f $fileName
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            param($exePath, $exeArgs)
+            try {
+                if ([string]::IsNullOrWhiteSpace($exeArgs)) {
+                    $p = Start-Process -FilePath $exePath -Wait -PassThru -ErrorAction Stop
+                } else {
+                    $p = Start-Process -FilePath $exePath -ArgumentList $exeArgs -Wait -PassThru -ErrorAction Stop
+                }
+                return ("CODE:{0}" -f $p.ExitCode)
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
+            }
+        } -ArgumentList @($remoteTarget, $Arguments)
 
-function Clear-RemoteTemp {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        Remove-Item -Path "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -Path "C:\Windows\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
-        "Временные файлы очищены."
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [void]$results.Add([PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = ("Ошибка запуска установщика: {0}" -f $matches[1]) })
+        } elseif ($line -match "^CODE:(-?\d+)$") {
+            $code = [int]$matches[1]
+            $st = if ($code -eq 0 -or $code -eq 3010) { "ok" } else { "err" }
+            [void]$results.Add([PSCustomObject]@{ PSComputerName = $pcName; Status = $st; Output = ("Код установки: {0}" -f $code) })
+        } else {
+            [void]$results.Add([PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = ("Установка завершена: {0}" -f $line) })
+        }
     }
+    return @($results)
+}
+
+function Get-RemoteSystemInfo {
+    param([string[]]$Session)
+    return @(Invoke-ParallelRemote -ComputerNames $Session -PerComputerBlock {
+        param($pcName)
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+            $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+            $up = (Get-Date) - $os.LastBootUpTime
+            $ramGb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
+            return ("OS: {0} / RAM: {1} GB / Uptime: {2} days" -f $os.Caption, $ramGb, [math]::Floor($up.TotalDays))
+        }
+        $info = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if (-not $info) { $info = "Нет данных" }
+        [PSCustomObject]@{ PSComputerName = $pcName; Info = $info }
+    })
 }
 
 function Get-RemoteDiskSpace {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
-            "Диск $($_.DeviceID) Свободно: $([math]::Round($_.FreeSpace/1GB,2)) ГБ из $([math]::Round($_.Size/1GB,2)) ГБ"
+    param([string[]]$Session)
+    return @(Invoke-ParallelRemote -ComputerNames $Session -PerComputerBlock {
+        param($pcName)
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            $disks = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction Stop
+            $parts = foreach ($d in $disks) {
+                $freeGb = [math]::Round($d.FreeSpace / 1GB, 1)
+                $sizeGb = [math]::Round($d.Size / 1GB, 1)
+                "{0} {1}/{2} GB свободно" -f $d.DeviceID, $freeGb, $sizeGb
+            }
+            return ($parts -join " | ")
         }
-    }
+        $text = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if (-not $text) { $text = "Нет данных о дисках" }
+        [PSCustomObject]@{ PSComputerName = $pcName; Output = $text }
+    })
 }
 
-function Restart-RemoteSpooler {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        Restart-Service -Name Spooler -Force -ErrorAction SilentlyContinue
-        "Служба печати перезапущена."
-    }
-}
-
-function Install-RemoteUpdates {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        try {
-            $updateSession = New-Object -ComObject Microsoft.Update.Session
-            $updateSearcher = $updateSession.CreateUpdateSearcher()
-            $searchResult = $updateSearcher.Search("IsInstalled=0 and Type='Software' and IsHidden=0")
-            
-            if ($searchResult.Updates.Count -eq 0) { return "Обновлений нет." }
-            
-            $updatesToInstall = New-Object -ComObject Microsoft.Update.UpdateColl
-            foreach ($update in $searchResult.Updates) { $updatesToInstall.Add($update) | Out-Null }
-            
-            $downloader = $updateSession.CreateUpdateDownloader()
-            $downloader.Updates = $updatesToInstall
-            $downloader.Download() | Out-Null
-            
-            $installer = $updateSession.CreateUpdateInstaller()
-            $installer.Updates = $updatesToInstall
-            $installResult = $installer.Install()
-            
-            return "Установлено обновлений: $($updatesToInstall.Count). Требуется перезагрузка: $($installResult.RebootRequired)"
-        } catch {
-            return "Ошибка установки обновлений: $($_.Exception.Message)"
+function Get-RemoteInstalledApps {
+    param([string[]]$Session)
+    $all = [System.Collections.Generic.List[object]]::new()
+    foreach ($pc in @($Session)) {
+        $target = ([string]$pc).Trim()
+        if (-not $target) { continue }
+        $out = Invoke-RemoteScriptBlock -ComputerName $target -ScriptBlock {
+            param($cName)
+            $paths = @(
+                "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*",
+                "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+            )
+            $items = foreach ($p in $paths) {
+                Get-ItemProperty -Path $p -ErrorAction SilentlyContinue |
+                    Where-Object { $_.DisplayName -and $_.DisplayName.Trim() -ne "" } |
+                    Select-Object @{N="PC";E={$cName}}, @{N="Name";E={$_.DisplayName}}, @{N="Version";E={$_.DisplayVersion}}, @{N="Publisher";E={$_.Publisher}}
+            }
+            $items | Sort-Object Name -Unique | ConvertTo-Json -Compress
+        } -ArgumentList @($target)
+        $parsed = ConvertFrom-RemoteJsonText -Lines $out
+        foreach ($row in @($parsed)) {
+            if ($null -ne $row) { [void]$all.Add($row) }
         }
     }
+    return @($all)
 }
 
 function Get-RemoteProcesses {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        Get-Process | Sort-Object -Property WorkingSet64 -Descending | 
-        Select-Object -First 20 -Property PSComputerName, ProcessName, Id, 
-        @{N='ОЗУ (МБ)';E={[math]::Round($_.WorkingSet64/1MB,2)}}
+    param([string[]]$Session)
+    $all = [System.Collections.Generic.List[object]]::new()
+    foreach ($pc in @($Session)) {
+        $target = ([string]$pc).Trim()
+        if (-not $target) { continue }
+        $out = Invoke-RemoteScriptBlock -ComputerName $target -ScriptBlock {
+            param($cName)
+            Get-Process -ErrorAction Stop |
+                Sort-Object WorkingSet64 -Descending |
+                Select-Object -First 20 @{N="PC";E={$cName}}, Id, ProcessName, @{N="RAM_MB";E={[math]::Round($_.WorkingSet64 / 1MB, 1)}} |
+                ConvertTo-Json -Compress
+        } -ArgumentList @($target)
+        $parsed = ConvertFrom-RemoteJsonText -Lines $out
+        foreach ($row in @($parsed)) {
+            if ($null -ne $row) { [void]$all.Add($row) }
+        }
     }
+    return @($all)
 }
 
 function Stop-RemoteProcess {
-    param($Session, $ProcessId, $ProcessName)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        param($pId, $pName)
-        try {
-            Stop-Process -Id $pId -Force -ErrorAction Stop
-            return "Процесс $pName (ID: $pId) завершен."
-        } catch {
-            return "Ошибка завершения $pName (ID: $pId): $_"
-        }
-    } -ArgumentList $ProcessId, $ProcessName
-}
-
-function Get-RemoteEventLogs {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        Get-WinEvent -FilterHashtable @{LogName='System'; Level=1,2; StartTime=(Get-Date).AddDays(-1)} -MaxEvents 30 -ErrorAction SilentlyContinue | 
-        Select-Object PSComputerName, TimeCreated, Id, LevelDisplayName, ProviderName, Message
-    }
-}
-
-function Find-RemoteFolder {
-    param($Session, [string]$SearchQuery)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        param($query)
-        if (Test-Path $query) { 
-            return [PSCustomObject]@{ PC = $env:COMPUTERNAME; Status = "Found"; Path = (Resolve-Path $query).Path } 
-        }
-        $searchPaths = @("C:\Program Files", "C:\Program Files (x86)", "C:\ProgramData", "C:\Users\Public")
-        $results = @()
-        foreach ($path in $searchPaths) {
-            if (Test-Path $path) {
-                $found = Get-ChildItem -Path $path -Filter "*$query*" -Directory -Recurse -Depth 2 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-                if ($found) { $results += $found }
+    param(
+        [string[]]$Session,
+        [Parameter(Mandatory = $true)]
+        $ProcessId,
+        [string]$ProcessName = ""
+    )
+    return @(Invoke-ParallelRemote -ComputerNames $Session -ExtraArgs @($ProcessId, $ProcessName) -PerComputerBlock {
+        param($pcName, $argsArr)
+        $pidVal = $argsArr[0]
+        $pNameVal = [string]$argsArr[1]
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            param($targetPid)
+            try {
+                Stop-Process -Id ([int]$targetPid) -Force -ErrorAction Stop
+                return "OK:Процесс ID $targetPid завершён."
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
             }
-        }
-        if ($results.Count -gt 0) {
-            return $results | Select-Object -First 5 | ForEach-Object { [PSCustomObject]@{ PC = $env:COMPUTERNAME; Status = "Found"; Path = $_ } }
+        } -ArgumentList @($pidVal)
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = ("Ошибка завершения {0} ({1}): {2}" -f $pNameVal, $pidVal, $matches[1]) }
         } else {
-            return [PSCustomObject]@{ PC = $env:COMPUTERNAME; Status = "NotFound"; Path = "Не найдено." }
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = ("Процесс {0} (ID {1}) завершён." -f $pNameVal, $pidVal) }
         }
-    } -ArgumentList $SearchQuery
-}
-
-# ==========================================
-# НОВЫЕ ФУНКЦИИ (Вкладка "Продвинутые")
-# ==========================================
-
-function Get-RemoteSessions {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        (quser) 2>$null | ForEach-Object {
-            $parts = $_ -split '\s+'
-            if ($parts[0] -ne 'USERNAME') {
-                [PSCustomObject]@{
-                    Пользователь = $parts[0]
-                    Сессия = $parts[1]
-                    ID = $parts[2]
-                    Статус = $parts[3]
-                }
-            }
-        }
-    }
-}
-
-function Stop-RemoteSession {
-    param($Session, $SessionId)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        param($sId)
-        logoff $sId 2>$null
-        return "Команда выхода отправлена для сессии ID: $sId"
-    } -ArgumentList $SessionId
+    })
 }
 
 function Get-RemoteServices {
-    param($Session, [string]$Filter)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        param($flt)
-        Get-Service | Where-Object { $_.DisplayName -like "*$flt*" -or $_.Name -like "*$flt*" } | 
-        Select-Object PSComputerName, Status, Name, DisplayName
-    } -ArgumentList $Filter
+    param(
+        [string[]]$Session,
+        [string]$Filter = ""
+    )
+    $all = [System.Collections.Generic.List[object]]::new()
+    foreach ($pc in @($Session)) {
+        $target = ([string]$pc).Trim()
+        if (-not $target) { continue }
+        $out = Invoke-RemoteScriptBlock -ComputerName $target -ScriptBlock {
+            param($cName, $flt)
+            $svcs = Get-Service -ErrorAction Stop
+            if ($flt -and $flt -ne "*") {
+                $svcs = $svcs | Where-Object { $_.Name -like "*$flt*" -or $_.DisplayName -like "*$flt*" }
+            }
+            $svcs | Select-Object @{N="PC";E={$cName}}, Name, DisplayName, @{N="Status";E={$_.Status.ToString()}}, @{N="StartType";E={$_.StartType.ToString()}} |
+                ConvertTo-Json -Compress
+        } -ArgumentList @($target, $Filter)
+        $parsed = ConvertFrom-RemoteJsonText -Lines $out
+        foreach ($row in @($parsed)) {
+            if ($null -ne $row) { [void]$all.Add($row) }
+        }
+    }
+    return @($all)
 }
 
 function Restart-RemoteService {
-    param($Session, $ServiceName)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        param($sName)
-        try {
-            Restart-Service -Name $sName -Force -ErrorAction Stop
-            return "Служба $sName перезапущена."
-        } catch {
-            return "Ошибка перезапуска $sName : $_"
+    param(
+        [string[]]$Session,
+        [Parameter(Mandatory = $true)]
+        [string]$ServiceName
+    )
+    return @(Invoke-ParallelRemote -ComputerNames $Session -ExtraArgs @($ServiceName) -PerComputerBlock {
+        param($pcName, $argsArr)
+        $svcName = [string]$argsArr[0]
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            param($sName)
+            try {
+                Restart-Service -Name $sName -Force -ErrorAction Stop
+                return "OK:Служба $sName перезапущена."
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
+            }
+        } -ArgumentList @($svcName)
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = ("Ошибка перезапуска службы {0}: {1}" -f $svcName, $matches[1]) }
+        } else {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = ("Служба {0} перезапущена." -f $svcName) }
         }
-    } -ArgumentList $ServiceName
+    })
+}
+
+function Restart-RemoteSpooler {
+    param([string[]]$Session)
+    return @(Invoke-ParallelRemote -ComputerNames $Session -PerComputerBlock {
+        param($pcName)
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            try {
+                Stop-Service -Name "Spooler" -Force -ErrorAction Stop
+                Get-ChildItem -Path "C:\Windows\System32\spool\PRINTERS\*" -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+                Start-Service -Name "Spooler" -ErrorAction Stop
+                return "OK:Служба печати (Spooler) перезапущена."
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
+            }
+        }
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = ("Ошибка службы печати: {0}" -f $matches[1]) }
+        } else {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = "Служба печати (Spooler) перезапущена." }
+        }
+    })
+}
+
+function Clear-RemoteTemp {
+    param([string[]]$Session)
+    return @(Invoke-ParallelRemote -ComputerNames $Session -PerComputerBlock {
+        param($pcName)
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            try {
+                Get-ChildItem -Path "C:\Windows\Temp\*" -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+                return "OK:Временные файлы C:\Windows\Temp очищены."
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
+            }
+        }
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = ("Ошибка очистки Temp: {0}" -f $matches[1]) }
+        } else {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = "Временные файлы C:\Windows\Temp очищены." }
+        }
+    })
 }
 
 function Clear-RemoteDNS {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        ipconfig /flushdns | Out-Null
-        return "Кэш DNS успешно очищен."
+    param([string[]]$Session)
+    return @(Invoke-ParallelRemote -ComputerNames $Session -PerComputerBlock {
+        param($pcName)
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            try {
+                Clear-DnsClientCache -ErrorAction Stop
+                return "OK:Кэш DNS очищен."
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
+            }
+        }
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = ("Ошибка сброса DNS: {0}" -f $matches[1]) }
+        } else {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = "Кэш DNS очищен." }
+        }
+    })
+}
+
+function Restart-RemotePC {
+    param([string[]]$Session)
+    return @(Invoke-ParallelRemote -ComputerNames $Session -PerComputerBlock {
+        param($pcName)
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            try {
+                Restart-Computer -Force -ErrorAction Stop
+                return "OK:Команда перезагрузки отправлена."
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
+            }
+        }
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = ("Ошибка перезагрузки: {0}" -f $matches[1]) }
+        } else {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = "Команда перезагрузки отправлена." }
+        }
+    })
+}
+
+function Invoke-RemoteCustomCommand {
+    param(
+        [string[]]$Session,
+        [Parameter(Mandatory = $true)]
+        [string]$Command
+    )
+    return @(Invoke-ParallelRemote -ComputerNames $Session -ExtraArgs @($Command) -PerComputerBlock {
+        param($pcName, $argsArr)
+        $cmdText = [string]$argsArr[0]
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            param($rawCmd)
+            try {
+                $res = Invoke-Expression $rawCmd 2>&1
+                return (($res | Out-String).Trim())
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
+            }
+        } -ArgumentList @($cmdText)
+        $joined = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join "`n").Trim()
+        if ($joined -match "^ERR:(.*)$") {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = $matches[1] }
+        } else {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = $(if ($joined) { $joined } else { "Выполнено (пустой вывод)." }) }
+        }
+    })
+}
+
+function Get-RemoteSessions {
+    param([string[]]$Session)
+    $all = [System.Collections.Generic.List[object]]::new()
+    foreach ($pc in @($Session)) {
+        $target = ([string]$pc).Trim()
+        if (-not $target) { continue }
+        $out = Invoke-RemoteScriptBlock -ComputerName $target -ScriptBlock {
+            param($cName)
+            $lines = query user 2>$null
+            $rows = @()
+            if ($lines) {
+                foreach ($ln in ($lines | Select-Object -Skip 1)) {
+                    $cleanLn = ($ln -replace '^\s*>', '').Trim()
+                    if (-not $cleanLn) { continue }
+                    $cols = $cleanLn -split '\s{2,}'
+                    if ($cols.Count -ge 3) {
+                        $rows += [PSCustomObject]@{
+                            PC      = $cName
+                            User    = $cols[0]
+                            Session = $cols[1]
+                            ID      = $cols[2]
+                            State   = if ($cols.Count -ge 4) { $cols[3] } else { "" }
+                        }
+                    }
+                }
+            }
+            $rows | ConvertTo-Json -Compress
+        } -ArgumentList @($target)
+        $parsed = ConvertFrom-RemoteJsonText -Lines $out
+        foreach ($row in @($parsed)) {
+            if ($null -ne $row) { [void]$all.Add($row) }
+        }
     }
+    return @($all)
 }
 
 function Get-RemoteOpenPorts {
-    param($Session)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | 
-        Select-Object PSComputerName, LocalAddress, LocalPort, OwningProcess | 
-        Sort-Object LocalPort
+    param([string[]]$Session)
+    $all = [System.Collections.Generic.List[object]]::new()
+    foreach ($pc in @($Session)) {
+        $target = ([string]$pc).Trim()
+        if (-not $target) { continue }
+        $out = Invoke-RemoteScriptBlock -ComputerName $target -ScriptBlock {
+            param($cName)
+            Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+                Select-Object @{N="PC";E={$cName}}, LocalAddress, LocalPort, OwningProcess, @{N="Process";E={(Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).ProcessName}} |
+                Sort-Object LocalPort |
+                ConvertTo-Json -Compress
+        } -ArgumentList @($target)
+        $parsed = ConvertFrom-RemoteJsonText -Lines $out
+        foreach ($row in @($parsed)) {
+            if ($null -ne $row) { [void]$all.Add($row) }
+        }
     }
+    return @($all)
 }
 
 function Remove-RemoteItem {
-    param($Session, [string]$Path)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        param($p)
-        try {
-            if (Test-Path $p) {
-                Remove-Item -Path $p -Recurse -Force -ErrorAction Stop
-                return "Успешно удалено: $p"
-            } else {
-                return "Ошибка: Путь не существует ($p)"
+    param(
+        [string[]]$Session,
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+    return @(Invoke-ParallelRemote -ComputerNames $Session -ExtraArgs @($Path) -PerComputerBlock {
+        param($pcName, $argsArr)
+        $targetPath = [string]$argsArr[0]
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            param($p)
+            try {
+                if (-not (Test-Path -LiteralPath $p)) {
+                    return "ERR:Путь не найден: $p"
+                }
+                Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+                return "OK:Удалено: $p"
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
             }
-        } catch {
-            return "Ошибка удаления $p : $_"
+        } -ArgumentList @($targetPath)
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = $matches[1] }
+        } else {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = ("Удалено: {0}" -f $targetPath) }
         }
-    } -ArgumentList $Path
-}
-# ... (ваш старый код Actions.ps1) ...
-
-# НОВАЯ: Точное копирование файла и проверка
-function Copy-RemoteInstaller {
-    param($Session, [string]$FilePath)
-    $fileName = Split-Path $FilePath -Leaf
-    $remotePath = "C:\Windows\Temp\$fileName"
-    
-    Copy-Item -Path $FilePath -Destination $remotePath -ToSession $Session -Force
-    
-    # Проверяем, что файл действительно появился
-    $exists = Invoke-Command -Session $Session -ScriptBlock { param($p) Test-Path $p } -ArgumentList $remotePath
-    return [PSCustomObject]@{ FileName = $fileName; RemotePath = $remotePath; Success = $exists }
+    })
 }
 
-# НОВАЯ: Удаление файла с удаленного ПК
-function Remove-RemoteFile {
-    param($Session, [string]$FileName)
-    return Invoke-Command -Session $Session -ScriptBlock {
-        param($name)
-        $path = "C:\Windows\Temp\$name"
-        if (Test-Path $path) {
-            Remove-Item -Path $path -Force -ErrorAction SilentlyContinue
-            return "Файл $name успешно удален."
+function Install-RemoteUpdates {
+    param([string[]]$Session)
+    return @(Invoke-ParallelRemote -ComputerNames $Session -PerComputerBlock {
+        param($pcName)
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            try {
+                UsoClient StartScan 2>$null | Out-Null
+                UsoClient StartDownload 2>$null | Out-Null
+                return "OK:Запущено сканирование и загрузка обновлений Windows."
+            } catch {
+                return ("ERR:{0}" -f $_.Exception.Message)
+            }
         }
-        return "Файл $name не найден."
-    } -ArgumentList $FileName
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^ERR:(.*)$") {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "err"; Output = ("Ошибка обновлений: {0}" -f $matches[1]) }
+        } else {
+            [PSCustomObject]@{ PSComputerName = $pcName; Status = "ok"; Output = "Запущено сканирование и загрузка обновлений Windows." }
+        }
+    })
+}
+
+function Find-RemoteFolder {
+    param(
+        [string[]]$Session,
+        [Parameter(Mandatory = $true)]
+        [string]$SearchQuery
+    )
+    return @(Invoke-ParallelRemote -ComputerNames $Session -ExtraArgs @($SearchQuery) -PerComputerBlock {
+        param($pcName, $argsArr)
+        $qVal = [string]$argsArr[0]
+        $out = Invoke-RemoteScriptBlock -ComputerName $pcName -ScriptBlock {
+            param($queryStr)
+            $found = Get-ChildItem -Path "C:\" -Directory -Filter "*$queryStr*" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            if ($found) {
+                return "FOUND:$found"
+            }
+            return "NOTFOUND"
+        } -ArgumentList @($qVal)
+        $line = (($out | Where-Object { $_ -and ($_ -notmatch '^System\.Object\[\]$') }) -join " ").Trim()
+        if ($line -match "^FOUND:(.*)$") {
+            [PSCustomObject]@{ PC = $pcName; Status = "Found"; Path = $matches[1] }
+        } else {
+            [PSCustomObject]@{ PC = $pcName; Status = "NotFound"; Path = "" }
+        }
+    })
 }

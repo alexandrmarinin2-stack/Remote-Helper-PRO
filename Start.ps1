@@ -1,15 +1,15 @@
-﻿# --- САМОПОВЫШЕНИЕ ПРАВ (UAC) ---
+﻿# Start.ps1
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
-    Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
+    Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -NoExit -File `"$PSCommandPath`"" -Verb RunAs
     Exit
 }
-# --------------------------------
+
+Set-Location -LiteralPath $PSScriptRoot
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# Включаем темный заголовок окна (с проверкой, чтобы не было ошибки при повторном запуске)
 if (-not ("DarkTitleBar" -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
@@ -26,11 +26,27 @@ public class DarkTitleBar {
 "@ -ErrorAction SilentlyContinue
 }
 
-# --- ПОДКЛЮЧАЕМ МОДУЛИ ---
-. "$PSScriptRoot\Utils.ps1"
-. "$PSScriptRoot\Core.ps1"
-. "$PSScriptRoot\Actions.ps1"
-. "$PSScriptRoot\UI.ps1"
+foreach ($module in @("Utils.ps1", "Core.ps1", "Actions.ps1", "UI.ps1")) {
+    $modulePath = Join-Path $PSScriptRoot $module
+    if (-not (Test-Path -LiteralPath $modulePath)) {
+        [System.Windows.Forms.MessageBox]::Show("Не найден файл: $modulePath", "Ошибка запуска", "OK", "Error") | Out-Null
+        Exit
+    }
 
-# --- ЗАПУСК ИНТЕРФЕЙСА ---
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($modulePath, [ref]$null, [ref]$parseErrors)
+    if ($parseErrors -and $parseErrors.Count -gt 0) {
+        $errText = ($parseErrors | ForEach-Object { "Строка $($_.Extent.StartLineNumber): $($_.Message)" }) -join "`n"
+        [System.Windows.Forms.MessageBox]::Show("Ошибка синтаксиса в $module`:`n$errText", "Ошибка загрузки", "OK", "Error") | Out-Null
+        Exit
+    }
+
+    . $modulePath
+}
+
+if (-not (Get-Command -Name "Show-MainForm" -ErrorAction SilentlyContinue)) {
+    [System.Windows.Forms.MessageBox]::Show("Функция Show-MainForm не найдена в UI.ps1.", "Ошибка запуска", "OK", "Error") | Out-Null
+    Exit
+}
+
 Show-MainForm
